@@ -16,10 +16,9 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Java-21-orange?logo=openjdk&logoColor=white" alt="Java 21"/>
-  <img src="https://img.shields.io/badge/Spring_Boot-3.2-6DB33F?logo=springboot&logoColor=white" alt="Spring Boot 3.2"/>
+  <img src="https://img.shields.io/badge/Rust-2024-B7410E?logo=rust&logoColor=white" alt="Rust"/>
   <img src="https://img.shields.io/badge/Three.js-WebGL-000000?logo=threedotjs&logoColor=white" alt="Three.js"/>
-  <img src="https://img.shields.io/badge/ONNX_Runtime-U²--Net-005CED?logo=onnx&logoColor=white" alt="ONNX Runtime"/>
+  <img src="https://img.shields.io/badge/ONNX-U²--Net-005CED?logo=onnx&logoColor=white" alt="U²-Net ONNX model"/>
   <a href="https://huggingface.co/spaces/shreyasvn/pixel-mosaic"><img src="https://img.shields.io/badge/Hosted_on-Hugging_Face-FFC24B?logo=huggingface&logoColor=black" alt="Hugging Face Space"/></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-4FD08A" alt="MIT License"/></a>
 </p>
@@ -38,8 +37,8 @@ No sign-up and nothing to install. Open the page and pick two images.
 - **GPU particle animation.** Three.js instanced points with custom shaders move every pixel at
   once — up to two million of them in a single draw call. The source holds for a beat, then flies
   into the target's shape.
-- **AI subject extraction.** A [U²-Net](https://github.com/xuebinqin/U-2-Net) saliency model on
-  ONNX Runtime separates subject from background in both images.
+- **AI subject extraction.** A [U²-Net](https://github.com/xuebinqin/U-2-Net) saliency model,
+  run in pure Rust, separates subject from background in both images.
 - **Binary streaming protocol.** Over a WebSocket the server sends a 32-byte header, then
   7 bytes per particle in 256 KB chunks.
 - **Fair under load.** Two mosaics are built at a time. Everyone else waits in a first-come,
@@ -57,7 +56,7 @@ No sign-up and nothing to install. Open the page and pick two images.
 flowchart TB
     pick["🌐 <b>Browser</b><br/>pick a source and a target<br/>downscale to ≤2 MP"]
 
-    subgraph server["☁️ Backend · Hugging Face Space"]
+    subgraph server["☁️ Backend · one Rust executable"]
         queue["Admission queue<br/>2 running · 8 waiting"]
         src["Source lane<br/>decode → U²-Net mask → pack"]
         tgt["Target lane<br/>decode → U²-Net mask → pack"]
@@ -118,7 +117,7 @@ memory and safety budgets — see **[ARCHITECTURE.md](ARCHITECTURE.md)**.
 | Resolution | up to 100 MP; anything over 2 MP is scaled down, in the browser where possible |
 | Usage | 30 mosaics per hour per client |
 
-The backend runs on a free Hugging Face Space. If it has been idle, the first request can take
+The hosted demo's backend runs on a free Hugging Face Space. If it has been idle, the first request can take
 up to a minute while it starts.
 
 ## 🧱 Tech stack
@@ -126,25 +125,22 @@ up to a minute while it starts.
 | Layer | Technology |
 | --- | --- |
 | Frontend | Three.js (WebGL), vanilla ES modules, GitHub Pages |
-| Backend | Java 21, Spring Boot 3.2, WebSocket streaming |
-| AI | U²-Net (`u2netp`) saliency model on ONNX Runtime |
-| Imaging | TwelveMonkeys + JAI ImageIO (JPEG / PNG / WebP) |
-| Infra | Docker, Hugging Face Spaces, GitHub Actions, Caffeine |
+| Backend | Rust, axum + tokio, WebSocket streaming |
+| AI | U²-Net (`u2netp`) saliency model on [tract](https://github.com/sonos/tract) |
+| Imaging | `image` crate (JPEG / PNG / WebP) |
+| Hosting | GitHub Pages for the frontend; the backend is a single executable |
 
-## 🐳 Run it yourself
+## 🦀 Run it yourself
 
-**1. Start the backend.** Use the published image:
-
-```bash
-docker run --rm -p 8080:7860 ghcr.io/shreyasnandurkar/pixel-mosaic:latest
-```
-
-or build it from source:
+**1. Start the backend.** You need [Rust](https://rustup.rs); there is nothing else to install.
 
 ```bash
-docker build -t pixel-mosaic .
-docker run --rm -p 8080:7860 pixel-mosaic
+cargo run --release
 ```
+
+It listens on <http://localhost:8080>. The build produces one self-contained executable with the
+model inside, `target/release/pixel-mosaic`, which you can copy to any machine with the same OS
+and run on its own.
 
 **2. Serve the frontend** from `localhost`. It connects to the backend on `localhost:8080`
 automatically.
@@ -156,33 +152,24 @@ python -m http.server 5500 -d frontend
 Then open <http://localhost:5500>. Opening `index.html` directly from disk won't work, because
 browsers block ES module imports from `file://`.
 
-<details>
-<summary>Prefer plain Maven?</summary>
-
-```bash
-mvn spring-boot:run        # backend on http://localhost:8080
-mvn test                   # unit + integration tests
-```
-
-Requires JDK 21. The U²-Net model ships with the repo (`src/main/resources/models/u2netp.onnx`);
-the tests that need it disable themselves if it is missing.
-</details>
+Run the unit and end-to-end tests with `cargo test --release`.
 
 <details>
 <summary>Configuration</summary>
 
-Set these in `src/main/resources/application.yml` or as environment variables.
+Set these as environment variables.
 
-| Setting | Default | Meaning |
+| Variable | Default | Meaning |
 | --- | --- | --- |
-| `pixelmosaic.max-concurrent` | `2` | mosaics processed at once; also the buffer-pool size |
-| `pixelmosaic.max-queued` | `8` | requests that can wait in line; more are turned away |
-| `pixelmosaic.max-streams` | `16` | concurrent payload streams |
-| `pixelmosaic.rate-limit-per-hour` | `30` | requests per client per hour |
-| `pixelmosaic.max-image-bytes` | `10485760` | per-image upload cap |
-| `pixelmosaic.max-pixels` | `2000000` | working resolution per image |
-| `pixelmosaic.trusted-proxy-hops` | `0` | proxies in front of the app that append to `X-Forwarded-For`; `0` uses the connection address |
-| `pixelmosaic.allowed-origins` | localhost + Pages origin | WebSocket and CORS allowlist |
+| `PORT` | `8080` | port to listen on |
+| `PIXELMOSAIC_MAX_CONCURRENT` | `2` | mosaics processed at once |
+| `PIXELMOSAIC_MAX_QUEUED` | `8` | requests that can wait in line; more are turned away |
+| `PIXELMOSAIC_MAX_STREAMS` | `16` | concurrent payload streams |
+| `PIXELMOSAIC_RATE_LIMIT_PER_HOUR` | `30` | requests per client per hour |
+| `PIXELMOSAIC_MAX_IMAGE_BYTES` | `10485760` | per-image upload cap |
+| `PIXELMOSAIC_MAX_PIXELS` | `2000000` | working resolution per image |
+| `PIXELMOSAIC_TRUSTED_PROXY_HOPS` | `0` | proxies in front of the app that append to `X-Forwarded-For`; `0` uses the connection address |
+| `PIXELMOSAIC_ALLOWED_ORIGINS` | localhost + Pages origin | comma-separated WebSocket and CORS allowlist; each may contain one `*` |
 | `ADMIN_TOKEN` | *(unset)* | enables `GET /admin/stats` (send it in the `X-Admin-Token` header) |
 
 Also available: `GET /health` and `GET /info`.
@@ -192,16 +179,16 @@ Also available: `GET /health` and `GET /info`.
 
 ```
 frontend/                     static WebGL client (GitHub Pages)
-src/main/java/com/pixelmosaic/
-  ├── ws/                     WebSocket handler + binary protocol
-  ├── pipeline/               decode → mask → pack → sort → map
-  ├── admission/              request queue + per-client rate limiting
-  ├── stats/                  usage counter
-  ├── web/                    health and admin endpoints
-  └── config/                 ONNX session, executors, buffer pool
-src/test/java/                unit tests + an end-to-end WebSocket round trip
-.github/workflows/            Pages deploy, Docker publish, keep-awake ping
-Dockerfile                    backend image (Hugging Face Space)
+src/
+  ├── main.rs                 configuration, HTTP endpoints, origin checks
+  ├── ws.rs                   WebSocket handler + binary protocol
+  ├── admission.rs            request queue + per-client rate limiting
+  ├── decode.rs               bounded image decoding + downscale
+  ├── mask.rs                 U²-Net inference + mask cleanup
+  ├── mosaic.rs               pack → sort → map
+  └── tests.rs                end-to-end tests against a live server
+models/u2netp.onnx            saliency model, compiled into the executable
+.github/workflows/            Pages deploy, keep-awake ping
 ARCHITECTURE.md               full technical design
 ```
 

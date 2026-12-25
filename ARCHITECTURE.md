@@ -2,7 +2,7 @@
 
 This document describes the system as it is built. It covers the data representation, the
 server pipeline, the wire protocol, the browser renderer, and the concurrency, memory and
-safety budgets that make it survivable on a free single-container host.
+safety budgets that make it survivable on a small free host.
 
 For how to run it, see [README.md](README.md).
 
@@ -42,9 +42,9 @@ flowchart LR
     subgraph gh["GitHub Pages"]
         fe["frontend/<br/>index.html · app.js · style.css<br/>Three.js from CDN"]
     end
-    subgraph hf["Hugging Face Space (Docker, 2 vCPU)"]
-        be["Spring Boot 3.2 · Java 21<br/>/ws/mosaic · /health · /info · /admin/stats"]
-        onnx["ONNX Runtime<br/>u2netp.onnx (4.4 MB)"]
+    subgraph hf["Backend host"]
+        be["one Rust executable · axum + tokio<br/>/ws/mosaic · /health · /info · /admin/stats"]
+        onnx["tract<br/>u2netp.onnx (4.4 MB, embedded)"]
         be --- onnx
     end
     fe <-->|"WSS"| be
@@ -55,7 +55,7 @@ Two independently deployed halves, no shared state and no database:
 | Half | Lives in | Deployed by | Hosted at |
 | --- | --- | --- | --- |
 | Static client | `frontend/` | `.github/workflows/pages.yml` | GitHub Pages |
-| Backend | `src/`, `Dockerfile` | `.github/workflows/docker-publish.yml` → GHCR; Space tracks its own branch | Hugging Face Space |
+| Backend | `src/`, `models/` | `cargo build --release`, then run the executable | any host that runs a binary; the public demo uses a Hugging Face Space |
 
 `.github/workflows/keep-awake.yml` pings `/health` every 12 hours so the Space does not go cold
 between visitors.
@@ -64,35 +64,23 @@ The client picks its endpoint from the hostname: `ws://localhost:8080/ws/mosaic`
 `localhost` or `127.0.0.1`, otherwise `wss://shreyasvn-pixel-mosaic.hf.space/ws/mosaic`
 (`CONFIG.WS_URL` in `frontend/app.js`).
 
-### Backend packages
+### Backend modules
 
-```
-com.pixelmosaic
-├── PixelMosaicApplication      Spring Boot entry point
-├── ws/MosaicWebSocketHandler   protocol state machine, framing, client-IP resolution
-├── pipeline/
-│   ├── MosaicPipeline          forks both lanes, joins, calls the mapper
-│   ├── ImageProcessor          one lane: decode → mask → pack
-│   ├── ImageDecoder            bounded ImageIO decode + downscale
-│   ├── OnnxMaskGenerator       U²-Net inference, threshold, morphology
-│   ├── PixelUtils              the 64-bit key: field maths, pack, unpack, split search
-│   ├── MosaicMapper            sort, split, dual-ratio match, payload writing
-│   ├── BufferPool              fixed set of preallocated RequestBuffers
-│   ├── RequestBuffers          per-request scratch arrays
-│   └── MosaicResult            payload + dimensions + particle count
-├── admission/
-│   ├── AdmissionQueue          bounded FIFO with live position callbacks
-│   └── RateLimiterService      Caffeine hourly counter per client key
-├── stats/UsageStats            processed counter + start time
-├── web/                        HealthController, AdminController
-└── config/                     AppConfig (beans, pools), WebSocketConfig, OnnxSessionFactory, ModelLoader
-```
+| File | Role |
+| --- | --- |
+| `main.rs` | configuration, listener, HTTP endpoints, CORS and origin checks |
+| `ws.rs` | the protocol, start to finish, and client-IP resolution |
+| `admission.rs` | `Queue`, a bounded FIFO with live positions; `RateLimiter`, hourly per client key |
+| `decode.rs` | bounded decode + downscale |
+| `mask.rs` | U²-Net inference, threshold, morphology |
+| `mosaic.rs` | the 64-bit key, sort, split, dual-ratio match, payload writing |
+| `tests.rs` | end-to-end tests |
 
 ---
 
 ## 3. The 64-bit pixel key
 
-Every pixel of both images becomes one `long`. Sorting that `long` array is the whole matching
+Every pixel of both images becomes one `i64`. Sorting that array is the whole matching
 algorithm — there is no separate comparator, no bucketing pass and no object allocation per pixel.
 
 ```
@@ -103,20 +91,18 @@ algorithm — there is no separate comparator, no bucketing pass and no object a
      └───────┴──────────┴─────────────┴────────┴──────────┴─────────┘
 ```
 
-`PixelUtils.packSource` and `PixelUtils.packTarget` produce identical layouts; both exist so the
-two lanes read symmetrically at the call site.
+`mosaic::key` builds it for both images.
 
 ### Why this layout
 
 Field order is significance order. A plain unsigned comparison of two keys compares subject
 membership first, then brightness, then hue, then the dither hash, and only then position. That
-is exactly the pairing rule, so `Arrays.sort(long[])` — a primitive dual-pivot quicksort with no
-boxing — implements it.
+is exactly the pairing rule, so a plain `sort_unstable` on the array implements it.
 
 Bit 63 is the sign bit, so foreground pixels (`FG = 1`) sort as negative values and land at the
-**front** of the sorted array. `PixelUtils.findFgBgSplit` binary-searches for the first
-non-negative element: indices `[0, split)` are foreground, `[split, len)` are background. Two
-contiguous lanes, found in O(log n), with no second pass over the data.
+**front** of the sorted array. `Lane::split` binary-searches for the first non-negative element:
+indices `[0, split)` are foreground, `[split, len)` are background. Two contiguous lanes, found in
+O(log n), with no second pass over the data.
 
 ### Field computation
 
@@ -143,7 +129,7 @@ hash shuffles those ties deterministically, scattering the choice of source pixe
 equivalence class.
 
 **X and Y — 16 bits each.** The payload coordinate. Capped at 65535 per axis, which is also
-`ImageDecoder.MAX_DIMENSION`.
+`MAX_DIMENSION` in `decode.rs`.
 
 ---
 
@@ -151,140 +137,108 @@ equivalence class.
 
 ```mermaid
 flowchart TB
-    conn["WebSocket connect<br/>per-key hourly rate limit"]
+    conn["WebSocket connect<br/>origin check, per-key hourly rate limit"]
     begin["begin_request JSON<br/>validate sizes + formats"]
     recv["two binary frames<br/>source, then target"]
-    adm["AdmissionQueue.submit<br/>slot free? run : queue : reject"]
-    buf["BufferPool.acquire()<br/>blocks until a scratch set is free"]
+    adm["Queue::enter<br/>slot free? run : wait : reject"]
 
-    subgraph par["processingPool — both lanes in parallel"]
-        s["source: decode → U²-Net → pack"]
-        t["target: decode → U²-Net → pack"]
+    subgraph par["mosaic::build — both lanes in parallel"]
+        s["source: decode → U²-Net → pack → sort"]
+        t["target: decode → U²-Net → pack → sort"]
     end
 
-    sort["MosaicMapper: parallel sort, split, dual-ratio match"]
+    map["split, dual-ratio match"]
     rel["slot released"]
-    stream["streamExecutor: header + 256 KB chunks + complete"]
+    stream["header + 256 KB chunks + complete"]
 
-    conn --> begin --> recv --> adm --> buf --> par
-    s & t --> sort --> rel --> stream
+    conn --> begin --> recv --> adm --> par
+    s & t --> map --> rel --> stream
 ```
+
+Each connection is one async task running `ws::run` from top to bottom, so the order of the
+protocol is the order of the code. Only `mosaic::build` leaves it, for a blocking thread.
 
 ### 4.1 Startup (once)
 
-`AppConfig` builds the singletons. The U²-Net model is copied out of the jar
-(`classpath:models/u2netp.onnx`) to a temp file marked `deleteOnExit`, because ONNX Runtime loads
-from a path, and one `OrtSession` is created for the whole process:
-
-```java
-opts.setIntraOpNumThreads(1);
-opts.setInterOpNumThreads(1);
-opts.setOptimizationLevel(OptLevel.ALL_OPT);
-opts.setMemoryPatternOptimization(true);
-opts.setExecutionMode(ExecutionMode.SEQUENTIAL);
-```
-
-Single-threaded inference is intentional on a 2 vCPU box: parallelism comes from running the two
-lanes of a request concurrently, so letting ORT also fan out would oversubscribe the CPU and add
-contention without reducing latency. The session is thread-safe and shared across all lanes.
-
-`BufferPool` allocates its `RequestBuffers` here too, so the steady-state heap is reached at
-startup rather than under load (§7).
+The model is compiled into the executable. `mask::load_model` parses and optimises it once, in
+about 0.1 s, and every request shares the result. Inference is single-threaded: parallelism comes
+from running a request's two lanes at the same time, so a small host is not oversubscribed.
 
 ### 4.2 Connection and admission
 
-On connect, `MosaicWebSocketHandler` wraps the session in a
-`ConcurrentWebSocketSessionDecorator` (30 s send time limit, `4 × chunkSize` = 1 MB send buffer) —
-necessary because the processing thread sends control frames while the stream thread sends
-payload. Then it resolves a rate-limit key and charges one request against it:
+The upgrade is refused with `403` unless the `Origin` is on the allowlist, is the server itself,
+or is absent (non-browser clients). Then `ws::client_key` resolves a rate-limit key and one
+request is charged against it:
 
-- `trusted-proxy-hops = 0` → the TCP remote address. This is the Space's configuration: the
-  Hugging Face edge does not pass a forwarded chain the app can trust, so the connection address
-  is the only honest signal.
-- `trusted-proxy-hops = n > 0` → `X-Forwarded-For`, flattened across headers, taking the entry
-  `n` hops from the right. Only the hops a known proxy appends can be trusted; anything further
-  left is client-supplied.
-- IPv4 keys are the address verbatim; IPv6 keys are truncated to the `/64` prefix
-  (`MosaicWebSocketHandler.rateLimitKey`), since a single subscriber routinely holds a whole /64
-  and per-address limiting would be trivially evaded.
+- `PIXELMOSAIC_TRUSTED_PROXY_HOPS = 0` → the TCP remote address. Right when nothing in front of
+  the app adds a forwarded chain it can trust.
+- `= n > 0` → `X-Forwarded-For`, flattened across headers, taking the entry `n` hops from the
+  right. Only the hops a known proxy appends can be trusted; anything further left is
+  client-supplied.
+- IPv4 keys are the address verbatim; IPv6 keys are truncated to the `/64` prefix, since a single
+  subscriber routinely holds a whole /64 and per-address limiting would be trivially evaded.
 
-Over the limit closes the socket with status `1008`. `RateLimiterService` keeps the counters in
-Caffeine with `expireAfterWrite(1h)` and `maximumSize(100_000)`, so the memory cost is bounded
-and no sweeper thread is needed.
+Over the limit closes the socket with status `1008`. `RateLimiter` keeps fixed one-hour windows
+that start at a client's first request, for at most 100,000 clients.
 
 ### 4.3 Handshake and upload
 
-The session advances through `AWAITING_BEGIN → AWAITING_SOURCE → AWAITING_TARGET → PROCESSING`.
 Any frame arriving out of order closes the connection. `begin_request` is validated before a
 single image byte is accepted: both declared sizes must be in `(0, max-image-bytes]`, and both
 declared formats must be in `{image/jpeg, image/png, image/webp}`. The client gets `accepted`
-with a request id, then sends two binary frames.
-
-Rejecting on the declared size is cheap and correct: the container's own binary buffer is capped
-at `max-image-bytes + 1 KB`, so an oversized frame cannot be assembled anyway.
+with a request id, then sends two binary frames. A frame larger than the cap is refused by the
+WebSocket layer whatever size was declared.
 
 ### 4.4 Admission
 
-`AdmissionQueue.submit` either starts the job (`running < max-concurrent`), parks it in a FIFO
-(`waiting.size() < max-queued`), or refuses it. A refusal sends `rejected / queue_full` and
-closes — a bounded refusal is a better experience than an unbounded wait.
+`Queue::enter` returns a `Ticket` that either runs at once, waits in a FIFO, or is refused. A
+refusal sends `rejected / queue_full` and closes — a bounded refusal is a better experience than
+an unbounded wait.
 
-Queued jobs get a `queued` frame with their position, and the whole waiting list is re-notified
-whenever the line moves. `MosaicJob.onQueuePosition` suppresses stale and non-monotonic updates,
-so a client's displayed position only ever counts down. Closing the socket while queued calls
-`AdmissionQueue.cancel`, which removes the job and renumbers the rest.
+A waiting client gets a `queued` frame each time its position changes, and positions only ever
+count down. Dropping a ticket gives up its place or hands its slot to the next in line, so a
+disconnect, an error and a panic all release it the same way. Once processing has started the
+ticket belongs to the work, not the connection: a client that leaves cannot free its slot while
+its mosaic is still using the CPU.
 
-### 4.5 Parallel fork: decode → mask → pack
+### 4.5 Parallel lanes: decode → mask → pack → sort
 
-`MosaicPipeline.process` takes one `RequestBuffers` from the pool — blocking if all are in use,
-which is the backstop that keeps memory flat even if admission is misconfigured — then runs both
-lanes on `processingPool` and joins.
+**Decode (`decode.rs`).**
 
-Each lane is `ImageProcessor.process`:
+1. The header's `width × height` is checked against 100 MP before any pixel is decoded. This is
+   the decompression-bomb defence: a 50 KB PNG declaring 30000×30000 is refused without ever
+   allocating its raster.
+2. The image is decoded, then sampled every `step = floor(sqrt(w·h / max-pixels))` pixels. The
+   decoders materialise the full source, up to 800 MB for a 100 MP 16-bit PNG, so images over
+   16 MP take turns.
+3. A corner-aligned bilinear resize brings the result to exactly `≤ max-pixels` and `≤ 65535` per
+   axis.
 
-**Decode (`ImageDecoder`).** Three guards, cheapest first:
+Alpha is dropped: the mosaic only moves RGB.
 
-1. Byte length against `MAX_BYTES` (10 MB).
-2. Header-only `width × height` against `MAX_SOURCE_PIXELS` (100 MP), read via `ImageReader`
-   before any pixel is decoded. This is the decompression-bomb defence: a 50 KB PNG declaring
-   30000×30000 is refused without ever allocating its raster.
-3. `ImageReadParam.setSourceSubsampling(step, step)` with
-   `step = floor(sqrt(w·h / max-pixels))`, so an oversized image is decimated **by the decoder**
-   and the full-resolution raster is never materialised.
-
-The decoded `BufferedImage` is converted to packed ARGB `int[]` by `extractArgb`, which reads the
-backing `DataBuffer` directly for the common layouts (`INT_ARGB`, `INT_RGB`, `INT_BGR`,
-`3BYTE_BGR`, `4BYTE_ABGR`, `BYTE_GRAY`) and falls back to drawing into a `TYPE_INT_ARGB` image
-for anything exotic. Subsampling is integer-only, so a final `bilinearResize` brings the result
-to exactly `≤ max-pixels` and `≤ 65535` per axis.
-
-**Mask (`OnnxMaskGenerator`).** Nearest-neighbour resize to 320×320, ImageNet normalisation
-(`mean .485/.456/.406`, `std .229/.224/.225`) into a CHW `float[3·320·320]`, copied into a
-direct `FloatBuffer` so ORT reads it without another copy. The first output tensor is thresholded
-at `> 0.5`, nearest-upsampled to full resolution, then cleaned with a morphological **open then
-close** using a 3×3 border-clamped kernel — open removes speckle outside the subject, close fills
-pinholes inside it. The result is a `BitSet` of `width × height`.
+**Mask (`mask.rs`).** Nearest-neighbour resize to 320×320 and ImageNet normalisation
+(`mean .485/.456/.406`, `std .229/.224/.225`) into a `1×3×320×320` tensor. The first output is
+thresholded at `> 0.5`, nearest-upsampled to full resolution, then cleaned with a morphological
+**open then close** using a 3×3 border-clamped kernel — open removes speckle outside the subject,
+close fills pinholes inside it.
 
 Nearest-neighbour is the right choice at both ends here: the input is about to be mangled by a
 saliency net that does not care about resampling quality, and the output is a binary mask where
 interpolation would only invent intermediate values that the threshold then discards.
 
-**Pack.** One pass over the raster writing `data[p] = pack(fg, lum, hue, hash, x, y)`.
+**Pack and sort.** One pass over the raster builds the keys, and one sort orders them.
 
-### 4.6 Join, sort and map (`MosaicMapper`)
-
-Both lanes are sorted concurrently (`Arrays.sort` per lane on the common pool), then
-`findFgBgSplit` locates each lane's boundary.
+### 4.6 Map (`mosaic::map`)
 
 If all four lanes are non-empty, two independent ratios are computed and each target pixel pulls
 from its own lane:
 
-```java
-fgRatio = srcSplit / tgtSplit;
-bgRatio = (srcLen - srcSplit) / (tgtLen - tgtSplit);
+```
+fgRatio = srcSplit / tgtSplit
+bgRatio = (srcLen - srcSplit) / (tgtLen - tgtSplit)
 
-i <  tgtSplit:  srcIdx = clamp((int)(i * fgRatio),                  0,        srcSplit - 1)
-i >= tgtSplit:  srcIdx = clamp(srcSplit + (int)((i-tgtSplit)*bgRatio), srcSplit, srcLen - 1)
+i <  tgtSplit:  srcIdx = min((int)(i * fgRatio),                       srcSplit - 1)
+i >= tgtSplit:  srcIdx = min(srcSplit + (int)((i-tgtSplit) * bgRatio), srcLen - 1)
 ```
 
 Two ratios rather than one is what keeps the subject intact. A single global ratio would let
@@ -293,42 +247,30 @@ frame the subject occupies — which is the normal case. Both branches clamp bec
 multiplication at the top of a lane can round past its last index.
 
 **Degenerate fallback.** If any of the four lanes is empty — a fully-salient image, or one the
-model found nothing in — the dual-ratio arithmetic would divide by zero. `mapSingleLane` then
-treats each image as one undivided lane with `ratio = srcLen / tgtLen` and logs a warning. The
-subject/background guarantee is lost; brightness and hue ordering still holds.
+model found nothing in — each image is treated as one undivided lane. The subject/background
+guarantee is lost; brightness and hue ordering still holds.
 
-`writeParticle` resolves the source pixel's true colour from `sourceRaster` (the key carries
-quantised luminance and hue, never the colour itself) and writes 7 bytes at
-`(tgtY · tgtWidth + tgtX) · 7`. Writing **in target raster order** is what shrinks the particle:
-the target coordinate is implied by the slot, so only the source coordinate and the RGB triple
-need to be on the wire.
-
-`logStats` samples 1000 target indices with a fixed seed and reports how many distinct source
-indices they hit — a cheap diversity check for whether the mapping is degenerating into a few
-repeated pixels.
+Each particle takes the source pixel's true colour from the raster (the key carries quantised
+luminance and hue, never the colour itself) and is written at `(tgtY · tgtWidth + tgtX) · 7`.
+Writing **in target raster order** is what shrinks the particle: the target coordinate is implied
+by the slot, so only the source coordinate and the RGB triple need to be on the wire.
 
 ### 4.7 Release and stream
 
-`MosaicJob.run` hands the finished `MosaicResult` to `streamExecutor` and returns, which releases
-the admission slot. **Processing holds a slot; streaming does not.** A client on a slow link
-cannot block the queue — the alternative would let one mobile connection idle a scarce
-compute slot for the length of a 14 MB transfer.
+The slot is released as soon as the mosaic is built. **Processing holds a slot; streaming does
+not.** A client on a slow link cannot block the queue — the alternative would let one mobile
+connection idle a scarce compute slot for the length of a 14 MB transfer.
 
-The stream thread sends the 32-byte header, then the payload as independent 256 KB binary
-messages, then `complete`. A send failure logs at INFO and closes the socket; a disconnected
-client is a normal event, not an error.
-
-Note that the `RequestBuffers` are released as `process` returns, while the payload — a fresh
-direct `ByteBuffer` — stays alive until the stream finishes. The scratch arrays are recycled;
-the payload cannot be, because its lifetime is the client's.
+The task sends the 32-byte header, then the payload as independent 256 KB binary messages, then
+`complete`. A frame that takes more than 30 s to send ends the connection.
 
 ---
 
 ## 5. Wire protocol
 
 One mosaic per WebSocket connection, at `/ws/mosaic`. Control frames are JSON text; images and
-payload are binary. All multi-byte integers are **big-endian** (Java's `ByteBuffer` default; the
-client reads with `DataView` and `littleEndian = false`).
+payload are binary. All multi-byte integers are **big-endian** (the client reads with
+`DataView` and `littleEndian = false`).
 
 ```mermaid
 sequenceDiagram
@@ -381,7 +323,7 @@ sequenceDiagram
 
 Particle `i` is the target pixel at `(i mod tgtWidth, floor(i / tgtWidth))`. Total payload is
 `particleCount × 7` bytes — 14 MB at the 2 MP cap. Each 256 KB chunk is its own WebSocket
-message, so the client can report progress and the container never has to buffer a single
+message, so the client can report progress and nothing has to buffer a single
 multi-megabyte frame.
 
 ### Errors
@@ -390,12 +332,11 @@ Every failure is a single JSON frame followed by a close. `error` reasons:
 `expected_begin_request`, `invalid_json`, `unexpected_message`, `source_too_large`,
 `target_too_large`, `unsupported_source_format`, `unsupported_target_format`, `invalid_image`,
 `processing_failed`. `rejected` reasons: `queue_full`. Close code `1008` means the hourly rate
-limit was exceeded; `1002` an unexpected binary frame.
+limit was exceeded; `1002` an unexpected binary frame; `1009` a control frame over 8 KB.
 
-`MosaicWebSocketHandler.reportFailure` maps `IllegalArgumentException` and `IOException` from the
-pipeline to `invalid_image` (the client's fault, logged at WARN) and everything else to
-`processing_failed` (ours, logged at ERROR with the stack trace). The client translates these to
-sentences in `ERROR_MESSAGES`; raw reason strings never reach the UI.
+An image that cannot be decoded is `invalid_image` (the client's fault); anything else that goes
+wrong is `processing_failed` (ours). Both are logged. The client translates reasons to sentences
+in `ERROR_MESSAGES`; raw reason strings never reach the UI.
 
 ---
 
@@ -487,47 +428,25 @@ particle radius the animation used.
 
 ## 7. Concurrency and memory
 
-### Thread pools (`AppConfig`)
+| Work | Runs on | Bounded by |
+| --- | --- | --- |
+| Connections, uploads, streaming | tokio's async threads | `PIXELMOSAIC_MAX_STREAMS` (16) for streaming |
+| Building a mosaic | one blocking thread, plus one for its second lane | `Queue`, `PIXELMOSAIC_MAX_CONCURRENT` (2) |
 
-| Bean | Size | Queue | Role |
-| --- | --- | --- | --- |
-| `requestExecutor` | `max-concurrent` (2) | unbounded | runs admitted jobs; bounded by `AdmissionQueue`, so the queue never fills |
-| `processingPool` | 4 | `ArrayBlockingQueue(10)` | the two lanes of each job — 2 concurrent × 2 lanes |
-| `streamExecutor` | `max-streams` (16) | unbounded | payload streaming, decoupled from compute slots |
-| Tomcat | 50 max, 10 min-spare | — | HTTP + WebSocket I/O |
-| ForkJoin common pool | — | — | the two `Arrays.sort` calls in `MosaicMapper` |
+Memory per running mosaic, at 2,000,000 pixels per image:
 
-All application pools use daemon threads so the JVM is never held open by an idle worker.
-
-### Heap
-
-`RequestBuffers`, at `max-pixels = 2,000,000`:
-
-| Array | Size |
+| Data | Size |
 | --- | --- |
-| `sourceData`, `targetData` — `long[2M]` | 16 MB each |
-| `sourceRaster`, `targetRaster` — `int[2M]` | 8 MB each |
-| `sourceMask`, `targetMask` — `BitSet(2M)` | ~250 KB each |
-| **per buffer** | **~48.5 MB** |
-| **× `max-concurrent` = 2** | **~97 MB** |
+| Keys, `i64` per pixel | 16 MB per image |
+| Raster, 3 bytes per pixel | 6 MB per image |
+| Payload, 7 bytes per target pixel | 14 MB, held until the stream finishes |
 
-Preallocated at startup and recycled for the life of the process. Two million pixels per image is
+These are allocated per request; the queue is what bounds them. Two million pixels per image is
 the number everything else is sized against: it is enough that a mosaic looks like a photograph,
-and small enough that this table stays well inside a free container.
+and small enough that this table stays well inside a free host.
 
-Transient per lane during processing: the decoded `int[]` before the copy into the pooled raster
-(up to 8 MB), the `BufferedImage` behind it, and the mask's working set — a `float[3·320²]`
-input (1.2 MB), the output `float[320²]`, and three full-resolution `boolean[]` buffers for the
-threshold, open and close passes (~2 MB each). These are ordinary short-lived garbage.
-
-### Direct memory
-
-The payload is `ByteBuffer.allocateDirect(particleCount × 7)` — up to 14 MB per mosaic, held
-from the end of mapping until the stream finishes. ONNX Runtime also holds its own native arena
-outside the heap.
-
-The container runs with `-Xmx2g -XX:MaxDirectMemorySize=512m`, which leaves room for ORT's native
-allocations plus the worst case of 2 in-flight payloads and a backlog of streams.
+Decoding a large source is the peak. Ordinary photos took the process to about 240 MB; two
+clients each sending two 100 MP 16-bit PNGs at the same time took it to about 960 MB.
 
 ---
 
@@ -535,47 +454,32 @@ allocations plus the worst case of 2 in-flight payloads and a backlog of streams
 
 | Guard | Value | Where | Against |
 | --- | --- | --- | --- |
-| Declared size check | 10 MB per image | `validateBegin` | oversized uploads, before any bytes |
-| Container binary buffer | 10 MB + 1 KB | `WebSocketConfig` | oversized frames at the transport |
-| Container text buffer | 8 KB | `WebSocketConfig` | oversized control frames |
-| Byte length check | `MAX_BYTES` 10 MB | `ImageDecoder` | same, at the decoder |
-| Header pixel check | 100 MP | `ImageDecoder` | decompression bombs, before decoding |
-| Decoder subsampling | to `max-pixels` | `ImageDecoder` | materialising a huge raster |
-| Dimension clamp | 65535 per axis | `ImageDecoder` | the 16-bit coordinate fields |
-| Format allowlist | JPEG, PNG, WebP | `validateBegin` | unexpected ImageIO codecs |
-| Rate limit | 30/hour per key | `RateLimiterService` | one client monopolising the Space |
-| Concurrency | 2 running, 8 waiting | `AdmissionQueue` | memory and CPU exhaustion |
-| Buffer pool | 2 buffer sets | `BufferPool` | memory, even if admission is misconfigured |
-| Send time limit | 30 s | session decorator | stalled clients pinning a stream thread |
-| Origin allowlist | `allowed-origins` | `WebSocketConfig`, CORS | cross-origin use of the Space |
-| Admin token | constant-time compare | `AdminController` | token guessing; 404 when unset |
+| Declared size check | 10 MB per image | `ws.rs` | oversized uploads, before any bytes |
+| WebSocket message cap | 10 MB | `main.rs` | oversized frames, whatever was declared |
+| Control frame cap | 8 KB | `ws.rs` | oversized JSON |
+| Header pixel check | 100 MP | `decode.rs` | decompression bombs, before decoding |
+| Large images take turns | over 16 MP | `decode.rs` | several huge rasters in memory at once |
+| Dimension clamp | 65535 per axis | `decode.rs` | the 16-bit coordinate fields |
+| Format allowlist | JPEG, PNG, WebP | `ws.rs`, `Cargo.toml` | unexpected codecs; no others are compiled in |
+| Rate limit | 30/hour per key | `admission.rs` | one client monopolising the host |
+| Concurrency | 2 running, 8 waiting | `admission.rs` | memory and CPU exhaustion |
+| Send time limit | 30 s per frame | `ws.rs` | stalled clients pinning a stream |
+| Origin allowlist | `PIXELMOSAIC_ALLOWED_ORIGINS` | `main.rs` | cross-origin use of the backend |
+| Admin token | constant-time compare | `main.rs` | token guessing; 404 when unset |
 
 `/admin/stats` returns **404**, not 401, when the token is unset or wrong — an endpoint that
 denies its own existence cannot be probed for the shape of a valid token.
 
-### Configuration (`application.yml`)
+### Configuration
 
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `server.port` | `${PORT:8080}` | 7860 in the container, for Hugging Face |
-| `pixelmosaic.model-path` | `classpath:models/u2netp.onnx` | ONNX model location |
-| `pixelmosaic.max-concurrent` | 2 | mosaics processed at once; also the buffer-pool size |
-| `pixelmosaic.max-queued` | 8 | waiting requests before `queue_full` |
-| `pixelmosaic.max-streams` | 16 | concurrent payload streams |
-| `pixelmosaic.rate-limit-per-hour` | 30 | requests per client key per hour |
-| `pixelmosaic.trusted-proxy-hops` | 0 | proxies that append to `X-Forwarded-For`; 0 = use the connection address |
-| `pixelmosaic.admin-token` | `${ADMIN_TOKEN:}` | empty disables `/admin/stats` |
-| `pixelmosaic.max-image-bytes` | 10485760 | per-image upload cap |
-| `pixelmosaic.max-pixels` | 2000000 | working resolution per image |
-| `pixelmosaic.chunk-size-bytes` | 262144 | payload chunk size |
-| `pixelmosaic.allowed-origins` | localhost + the Pages origin | WebSocket and CORS allowlist |
+Environment variables only; the full table is in [README.md](README.md#-run-it-yourself).
 
 ### HTTP endpoints
 
 | Endpoint | Returns |
 | --- | --- |
 | `GET /health` | `OK` — used by the keep-awake workflow |
-| `GET /info` | version, `maxConcurrent`, whether the model loaded |
+| `GET /info` | version, `maxConcurrent`, `modelLoaded` (always true: the server does not start without it) |
 | `GET /admin/stats` | processed count and start time; needs `X-Admin-Token` |
 
 ---
@@ -583,22 +487,12 @@ denies its own existence cannot be probed for the shape of a valid token.
 ## 9. Tests
 
 ```bash
-mvn test
+cargo test --release
 ```
 
-| Test | Covers |
-| --- | --- |
-| `PixelUtilsTest` | luminance and hue edges, the achromatic sentinel, pack/unpack round trips, split search |
-| `ImageDecoderTest` | oversize rejection, decompression bomb, garbage input, downscale, subsampled decode, bilinear correctness |
-| `MosaicMapperTest` | dual-lane mapping, target raster order, degenerate fallback, index bounds |
-| `OnnxMaskGeneratorTest` | mask dimensions and thresholding |
-| `AdmissionQueueTest` | queueing past concurrency, rejection past the queue, cancellation renumbering the line |
-| `RateLimitKeyTest` | IPv4 verbatim, IPv6 collapsed to `/64` |
-| `WebSocketIntegrationTest` | full round trip against an embedded server with synthetic PNGs |
-| `PipelineSmokeTest` | a `main` for eyeballing mapping statistics on real images |
-
-`WebSocketIntegrationTest` and `OnnxMaskGeneratorTest` need the model on the classpath and
-disable themselves via `ModelLoader.isAvailable()` when it is absent.
+Unit tests sit at the bottom of each module. `tests.rs` starts a real server on a free port and
+drives it over a WebSocket: a full round trip with the real model, the queue moving, filling and
+surviving disconnects, every kind of refusal, and the origin checks.
 
 ---
 
@@ -611,13 +505,13 @@ disable themselves via `ModelLoader.isAvailable()` when it is absent.
   out of scope.
 - **The hue field is unused for greys.** By design — all near-greys share the sentinel and are
   separated only by luminance and the dither hash.
-- **No persistence.** No accounts, no stored images, no history. `UsageStats` is an in-memory
-  counter that resets on restart.
+- **No persistence.** No accounts, no stored images, no history. The processed count is in
+  memory and resets on restart.
 - **One mosaic per connection.** No reuse; the client reconnects for each generate.
 - **Cold starts.** The free Space suspends when idle; the first request after a suspension waits
-  for the container and the ONNX session. The keep-awake workflow reduces but does not remove
+  for it to start. The keep-awake workflow reduces but does not remove
   this.
-- **`max-pixels` bounds everything.** Working resolution, heap, payload size and the download are
+- **`max-pixels` bounds everything.** Working resolution, memory, payload size and the download are
   all derived from it. Raising it means re-deriving §7.
 
 ---
@@ -626,14 +520,12 @@ disable themselves via `ModelLoader.isAvailable()` when it is absent.
 
 | Layer | Choice |
 | --- | --- |
-| Language | Java 21 |
-| Framework | Spring Boot 3.2.5 (`spring-boot-starter-websocket`) |
-| Inference | ONNX Runtime 1.17.3, U²-Net (`u2netp`, 4.4 MB) |
-| Imaging | ImageIO + TwelveMonkeys 3.10.1 (JPEG, WebP) + jai-imageio-core 1.4.0 |
-| Caching | Caffeine |
+| Language | Rust, 2024 edition |
+| Server | axum on tokio |
+| Inference | tract, U²-Net (`u2netp`, 4.4 MB) |
+| Imaging | `image` crate (JPEG, PNG, WebP) |
 | Client | Three.js (WebGL), vanilla ES modules, no build step |
-| Container | `maven:3.9-eclipse-temurin-21` → `eclipse-temurin:21-jre`, multi-stage |
-| CI/CD | GitHub Actions → GitHub Pages and GHCR; Hugging Face Space for the backend |
+| CI/CD | GitHub Actions → GitHub Pages for the frontend |
 
 ---
 
