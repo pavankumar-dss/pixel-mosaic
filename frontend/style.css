@@ -588,16 +588,6 @@ footer {
   color: #fff;
 }
 
-.footer-credit {
-  font-family: var(--font-mono);
-  font-size: 13px;
-  color: var(--mute);
-}
-
-.footer-credit .heart {
-  color: #ff6b6b;
-}
-
 .footer-link {
   font-family: var(--font-mono);
   font-size: 13px;

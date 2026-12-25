@@ -4,22 +4,13 @@ import * as THREE from "three";
 // SECTION 1 — Constants & Configuration
 // ===========================================================================
 const CONFIG = {
-  WS_URL:
-    location.hostname === "localhost" || location.hostname === "127.0.0.1"
-      ? "ws://localhost:8080/ws/mosaic"
-      : "wss://shreyasvn-pixel-mosaic.hf.space/ws/mosaic",
   ANIMATION_DURATION_MS: 10000,
   HOLD_MS: 1000,
-  MAX_FILE_BYTES: 10 * 1024 * 1024,
   ACCEPTED_TYPES: ["image/jpeg", "image/png", "image/webp"],
-  CHUNK_SIZE: 262144,
-  HEADER_BYTES: 32,
   BYTES_PER_PARTICLE: 7,
-  MAX_UPLOAD_PIXELS: 2_000_000,
-  UPLOAD_JPEG_QUALITY: 0.9,
+  MAX_PIXELS: 2_000_000,
 };
 
-const MAGIC = 0x4d4f5302;
 const LITTLE_ENDIAN = false;
 
 // ===========================================================================
@@ -35,9 +26,10 @@ const STATES = {
 };
 
 let currentState = STATES.EMPTY;
-let sourceFile = null;
-let targetFile = null;
-let ws = null;
+let sourceImage = null;
+let targetImage = null;
+let worker = null;
+let building = null; // the pair being built, since the user can pick others meanwhile
 
 function setState(newState, data = {}) {
   currentState = newState;
@@ -71,7 +63,7 @@ function setState(newState, data = {}) {
 }
 
 // ===========================================================================
-// SECTION 3 — File Upload Handling
+// SECTION 3 — Choosing Images
 // ===========================================================================
 function initFileInputs() {
   document
@@ -86,21 +78,18 @@ function handleFileSelect(event, slot) {
   const file = event.target.files[0];
   if (!file) return;
 
-  if (file.size > CONFIG.MAX_FILE_BYTES) {
-    showFileError(slot, "File too large (max 10MB)");
-    return;
-  }
   if (!CONFIG.ACCEPTED_TYPES.includes(file.type)) {
     showFileError(slot, "Unsupported format. Use JPEG, PNG, or WebP");
     return;
   }
 
   const token = (selectTokens[slot] = (selectTokens[slot] || 0) + 1);
-  prepareUpload(file)
-    .then((record) => {
+  getWorker(); // starts loading the engine while the user picks the other image
+  readPixels(file)
+    .then((image) => {
       if (selectTokens[slot] !== token) return;
-      if (slot === "source") sourceFile = record;
-      else targetFile = record;
+      if (slot === "source") sourceImage = image;
+      else targetImage = image;
 
       showThumbnail(slot, file);
       checkBothReady();
@@ -112,48 +101,21 @@ function handleFileSelect(event, slot) {
 
 const selectTokens = {};
 
-async function prepareUpload(file) {
-  const original = async () => ({
-    name: file.name,
-    bytes: await file.arrayBuffer(),
-    type: file.type,
-    size: file.size,
-  });
-
-  if (typeof createImageBitmap !== "function" || typeof OffscreenCanvas !== "function") {
-    return original();
-  }
-
-  let bitmap;
+// Decodes the file and scales it down to the working size.
+async function readPixels(file) {
+  const bitmap = await createImageBitmap(file);
   try {
-    bitmap = await createImageBitmap(file);
-  } catch {
-    return original();
-  }
+    const scale = Math.min(1, Math.sqrt(CONFIG.MAX_PIXELS / (bitmap.width * bitmap.height)));
+    const width = Math.max(1, Math.floor(bitmap.width * scale));
+    const height = Math.max(1, Math.floor(bitmap.height * scale));
 
-  try {
-    const { width, height } = bitmap;
-    if (width * height <= CONFIG.MAX_UPLOAD_PIXELS) return original();
-
-    const scale = Math.sqrt(CONFIG.MAX_UPLOAD_PIXELS / (width * height));
-    const w = Math.max(1, Math.floor(width * scale));
-    const h = Math.max(1, Math.floor(height * scale));
-
-    const canvas = new OffscreenCanvas(w, h);
-    const ctx = canvas.getContext("2d");
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
     ctx.imageSmoothingQuality = "high";
-    ctx.drawImage(bitmap, 0, 0, w, h);
-
-    const type = file.type === "image/png" ? "image/png" : "image/jpeg";
-    const blob = await canvas.convertToBlob({ type, quality: CONFIG.UPLOAD_JPEG_QUALITY });
-    return {
-      name: file.name,
-      bytes: await blob.arrayBuffer(),
-      type,
-      size: blob.size,
-    };
-  } catch {
-    return original();
+    ctx.drawImage(bitmap, 0, 0, width, height);
+    return { width, height, pixels: ctx.getImageData(0, 0, width, height).data };
   } finally {
     bitmap.close();
   }
@@ -194,8 +156,8 @@ function getCard(slot) {
 }
 
 function resetUploads() {
-  sourceFile = null;
-  targetFile = null;
+  sourceImage = null;
+  targetImage = null;
   ["source", "target"].forEach((slot) => {
     const card = getCard(slot);
     card.querySelector(".thumb-img").hidden = true;
@@ -218,193 +180,68 @@ function checkBothReady() {
     STATES.DONE,
     STATES.ERROR,
   ];
-  if (sourceFile && targetFile && resettable.includes(currentState)) {
+  if (sourceImage && targetImage && resettable.includes(currentState)) {
     setState(STATES.READY);
   }
 }
 
 // ===========================================================================
-// SECTION 4 — WebSocket Protocol
+// SECTION 4 — Building the Mosaic
 // ===========================================================================
-let receivedBytes = 0;
-let expectedBytes = 0;
-let headerParsed = false;
-let payloadChunks = [];
-let particleCount = 0;
-let srcW, srcH, tgtW, tgtH;
+const STEPS = ["Finding the source's subject…", "Finding the target's subject…", "Matching pixels…"];
 
-function connect() {
-  receivedBytes = 0;
-  expectedBytes = 0;
-  headerParsed = false;
-  payloadChunks = [];
-  particleCount = 0;
+function getWorker() {
+  if (!worker) {
+    worker = new Worker("worker.js");
+    worker.onmessage = ({ data }) => {
+      if (data.error) workerFailed(data.error);
+      else if (data.payload) showMosaic(data.payload);
+      else {
+        updateWorkingProgress(5 + data.step * 45);
+        updateWorkingStatus(STEPS[data.step]);
+      }
+    };
+    worker.onerror = (event) => workerFailed(event.message);
+  }
+  return worker;
+}
+
+// A crashed engine cannot be reused, so the next attempt starts a new one.
+function workerFailed(why) {
+  console.error("engine failed:", why);
+  worker.terminate();
+  worker = null;
+  if (currentState === STATES.WORKING) {
+    setState(STATES.ERROR, {
+      reason: "Something went wrong while building your mosaic. Please try again.",
+    });
+  }
+}
+
+function buildMosaic() {
   updateWorkingProgress(0);
-  updateWorkingText("Processing…");
-  updateWorkingStatus("Connecting…");
-
-  ws = new WebSocket(CONFIG.WS_URL);
-  ws.binaryType = "arraybuffer";
-
-  ws.onopen = () => sendBeginRequest();
-
-  ws.onmessage = (event) => {
-    if (typeof event.data === "string") {
-      handleTextFrame(JSON.parse(event.data));
-    } else {
-      handleBinaryFrame(event.data);
-    }
-  };
-
-  ws.onerror = () => {
-    setState(STATES.ERROR, { reason: "WebSocket connection failed" });
-  };
-
-  ws.onclose = (event) => {
-    if (currentState !== STATES.WORKING) return;
-    if (event.code === 1008) {
-      setState(STATES.ERROR, {
-        reason: "You've reached the hourly request limit. Please try again later.",
-      });
-    } else {
-      setState(STATES.ERROR, { reason: `Connection closed (${event.code})` });
-    }
-  };
+  updateWorkingStatus("Loading the model…");
+  building = [sourceImage, targetImage];
+  const { width, height } = targetImage;
+  document.querySelector(".canvas-section").style.aspectRatio = `${width} / ${height}`;
+  getWorker().postMessage(building);
 }
 
-function sendBeginRequest() {
-  ws.send(
-    JSON.stringify({
-      type: "begin_request",
-      source_bytes: sourceFile.size,
-      target_bytes: targetFile.size,
-      source_format: sourceFile.type,
-      target_format: targetFile.type,
-    })
-  );
-}
-
-const ERROR_MESSAGES = {
-  queue_full:
-    "Lots of people are making mosaics right now and the line is full. Please try again in a minute.",
-  server_busy: "The server is busy. Please try again in a minute.",
-  invalid_image:
-    "One of the images couldn't be read, or its dimensions are too large (max 100 megapixels).",
-  source_too_large: "The source image is too large (max 10 MB).",
-  target_too_large: "The target image is too large (max 10 MB).",
-  unsupported_source_format: "The source image format isn't supported. Use JPEG, PNG, or WebP.",
-  unsupported_target_format: "The target image format isn't supported. Use JPEG, PNG, or WebP.",
-  processing_failed: "Something went wrong while building your mosaic. Please try again.",
-};
-
-function friendlyError(reason) {
-  return ERROR_MESSAGES[reason] || "Something went wrong. Please try again.";
-}
-
-function handleTextFrame(msg) {
-  switch (msg.type) {
-    case "accepted":
-      updateWorkingText("Uploading…");
-      updateWorkingStatus("Sending your images");
-      ws.send(sourceFile.bytes);
-      ws.send(targetFile.bytes);
-      break;
-    case "queued":
-      updateWorkingText("You're in line");
-      updateWorkingStatus(
-        msg.position === 1
-          ? "You're next — starting as soon as a slot frees up"
-          : `#${msg.position} in the queue — ${msg.position - 1} ahead of you`
-      );
-      break;
-    case "processing":
-      updateWorkingText("Processing…");
-      updateWorkingStatus("Generating segmentation mask…");
-      break;
-    case "rejected":
-      setState(STATES.ERROR, { reason: friendlyError(msg.reason) });
-      ws.close();
-      break;
-    case "complete":
-      onPayloadComplete(msg.particle_count);
-      break;
-    case "error":
-      setState(STATES.ERROR, { reason: friendlyError(msg.reason) });
-      ws.close();
-      break;
-  }
-}
-
-function handleBinaryFrame(data) {
-  if (!headerParsed) {
-    parseHeader(data);
-    return;
-  }
-
-  payloadChunks.push(data);
-  receivedBytes += data.byteLength;
-
-  const pct = Math.min((receivedBytes / expectedBytes) * 100, 99);
-  updateWorkingProgress(pct);
-  updateWorkingStatus(`Receiving payload… ${Math.round(pct)}%`);
-}
-
-function parseHeader(data) {
-  const view = new DataView(data);
-  const magic = view.getUint32(0, LITTLE_ENDIAN);
-  if (magic !== MAGIC) {
-    setState(STATES.ERROR, { reason: "Invalid server response" });
-    ws.close();
-    return;
-  }
-  particleCount = view.getUint32(8, LITTLE_ENDIAN);
-  srcW = view.getUint32(12, LITTLE_ENDIAN);
-  srcH = view.getUint32(16, LITTLE_ENDIAN);
-  tgtW = view.getUint32(20, LITTLE_ENDIAN);
-  tgtH = view.getUint32(24, LITTLE_ENDIAN);
-  expectedBytes = particleCount * CONFIG.BYTES_PER_PARTICLE;
-  headerParsed = true;
-  document.querySelector(".canvas-section").style.aspectRatio = `${tgtW} / ${tgtH}`;
-  updateWorkingStatus("Receiving payload…");
-  console.log(
-    `Header parsed: ${particleCount} particles, src=${srcW}x${srcH}, tgt=${tgtW}x${tgtH}`
-  );
-}
-
-function onPayloadComplete(confirmedCount) {
-  const total = payloadChunks.reduce((s, c) => s + c.byteLength, 0);
-  const assembled = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of payloadChunks) {
-    assembled.set(new Uint8Array(chunk), offset);
-    offset += chunk.byteLength;
-  }
-
-  console.log(
-    `Payload assembled: ${total} bytes, ${confirmedCount} particles`
-  );
-
-  const parsed = parsePayload(assembled.buffer, confirmedCount);
-
+function showMosaic(payload) {
+  const [{ width: srcW, height: srcH }, { width: tgtW, height: tgtH }] = building;
+  const count = tgtW * tgtH;
   window.mosaicData = {
-    startX: parsed.startX,
-    startY: parsed.startY,
-    endX: parsed.endX,
-    endY: parsed.endY,
-    colors: parsed.colors,
-    count: confirmedCount,
+    ...parsePayload(payload, count, srcW, srcH, tgtW, tgtH),
+    count,
     srcW,
     srcH,
     tgtW,
     tgtH,
   };
-  console.log("mosaicData ready for renderer:", window.mosaicData);
-
-  ws.close();
   setState(STATES.ANIMATING);
 }
 
-function parsePayload(buffer, count) {
+function parsePayload(buffer, count, srcW, srcH, tgtW, tgtH) {
   const startX = new Float32Array(count);
   const startY = new Float32Array(count);
   const endX = new Float32Array(count);
@@ -428,10 +265,6 @@ function parsePayload(buffer, count) {
 // ===========================================================================
 // SECTION 5 — UI Helpers
 // ===========================================================================
-function updateWorkingText(text) {
-  document.getElementById("working-text").textContent = text;
-}
-
 function updateWorkingStatus(text) {
   document.getElementById("working-status").textContent = text;
 }
@@ -660,7 +493,7 @@ const renderer = new MosaicRenderer(document.getElementById("mosaic-canvas"));
 // ===========================================================================
 function downloadMosaic() {
   if (!window.mosaicData) return;
-  const { endX, endY, colors, count, tgtW, tgtH } = window.mosaicData;
+  const { colors, count, tgtW, tgtH } = window.mosaicData;
 
   const offscreen = new OffscreenCanvas(tgtW, tgtH);
   const ctx = offscreen.getContext("2d");
@@ -671,9 +504,7 @@ function downloadMosaic() {
   const px = imageData.data;
 
   for (let i = 0; i < count; i++) {
-    const x = Math.round(endX[i] * (tgtW - 1));
-    const y = Math.round(endY[i] * (tgtH - 1));
-    const idx = (y * tgtW + x) * 4;
+    const idx = i * 4; // particles are in raster order
     px[idx] = Math.round(colors[i * 3] * 255);
     px[idx + 1] = Math.round(colors[i * 3 + 1] * 255);
     px[idx + 2] = Math.round(colors[i * 3 + 2] * 255);
@@ -697,7 +528,7 @@ function downloadMosaic() {
 document.getElementById("btn-generate").onclick = () => {
   if (currentState !== STATES.READY) return;
   setState(STATES.WORKING);
-  connect();
+  buildMosaic();
 };
 
 document.getElementById("btn-try-again").onclick = () => {

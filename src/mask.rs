@@ -1,6 +1,6 @@
 //! Finds the subject of an image with the U²-Net saliency model.
 
-use crate::decode::Raster;
+use crate::mosaic::Raster;
 use std::sync::Arc;
 use tract_onnx::prelude::*;
 

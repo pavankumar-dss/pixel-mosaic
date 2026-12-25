@@ -1,0 +1,4 @@
+# Every browser the site supports has WebAssembly SIMD. The model draws no random numbers, so
+# getrandom needs no browser glue.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128", "--cfg", 'getrandom_backend="unsupported"']

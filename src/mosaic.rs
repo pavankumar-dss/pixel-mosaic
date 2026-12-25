@@ -12,50 +12,25 @@
 //! bits 15-0   y
 //! ```
 
-use crate::decode::{Raster, Rgb, decode};
-use crate::mask::{Model, subject_mask};
-
+/// Each particle is a source x and y (u16 big-endian), then r, g and b.
 pub const BYTES_PER_PARTICLE: usize = 7;
 
-pub enum Error {
-    /// The client sent something that is not a usable image.
-    BadImage(String),
-    Internal(String),
+pub type Rgb = [u8; 3];
+
+pub struct Raster {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<Rgb>,
 }
 
-pub struct Mosaic {
-    /// One particle per target pixel in raster order: source x and y (u16 big-endian), r, g, b.
-    pub payload: Vec<u8>,
-    pub source_size: (usize, usize),
-    pub target_size: (usize, usize),
-}
-
-struct Lane {
+/// One image, with its pixels in matching order.
+pub struct Lane {
     raster: Raster,
     keys: Vec<i64>,
 }
 
-pub fn build(model: &Model, source: &[u8], target: &[u8], max_pixels: u32) -> Result<Mosaic, Error> {
-    let lane = |bytes| -> Result<Lane, Error> {
-        let raster = decode(bytes, max_pixels).map_err(Error::BadImage)?;
-        let mask = subject_mask(model, &raster).map_err(|e| Error::Internal(format!("{e:#}")))?;
-        Ok(Lane::new(raster, &mask))
-    };
-    let (source, target) = std::thread::scope(|s| {
-        let source = s.spawn(|| lane(source));
-        let target = lane(target);
-        (source.join().expect("source lane panicked"), target)
-    });
-    let (source, target) = (source?, target?);
-    Ok(Mosaic {
-        payload: map(&source, &target),
-        source_size: (source.raster.width, source.raster.height),
-        target_size: (target.raster.width, target.raster.height),
-    })
-}
-
 impl Lane {
-    fn new(raster: Raster, mask: &[bool]) -> Self {
+    pub fn new(raster: Raster, mask: &[bool]) -> Self {
         let mut keys: Vec<i64> = raster
             .pixels
             .iter()
@@ -73,7 +48,8 @@ impl Lane {
     }
 }
 
-fn map(source: &Lane, target: &Lane) -> Vec<u8> {
+/// One particle per target pixel, in raster order.
+pub fn map(source: &Lane, target: &Lane) -> Vec<u8> {
     let (src_len, tgt_len) = (source.keys.len(), target.keys.len());
     let (mut src_split, mut tgt_split) = (source.split(), target.split());
     // Without both a subject and a background on each side, match the images as one lane.
@@ -174,7 +150,7 @@ mod tests {
             let source = lane(src.0, src.1, src_subject);
             let payload = map(&source, &lane(tgt.0, tgt.1, tgt_subject));
             assert_eq!(payload.len(), tgt.0 * tgt.1 * BYTES_PER_PARTICLE);
-            for (slot, p) in payload.chunks_exact(BYTES_PER_PARTICLE).enumerate() {
+            for (slot, p) in payload.as_chunks::<BYTES_PER_PARTICLE>().0.iter().enumerate() {
                 let (x, y) = (u16::from_be_bytes([p[0], p[1]]) as usize, u16::from_be_bytes([p[2], p[3]]) as usize);
                 assert!(x < src.0 && y < src.1);
                 let from = y * src.0 + x;
@@ -188,7 +164,7 @@ mod tests {
     fn a_missing_lane_falls_back_to_one() {
         for (src_subject, tgt_subject) in [(100, 50), (0, 50), (50, 100), (50, 0), (0, 0), (100, 100)] {
             let payload = map(&lane(10, 10, src_subject), &lane(10, 10, tgt_subject));
-            let mut used: Vec<_> = payload.chunks_exact(BYTES_PER_PARTICLE).map(|p| p[..4].to_vec()).collect();
+            let mut used: Vec<_> = payload.as_chunks::<BYTES_PER_PARTICLE>().0.iter().map(|p| p[..4].to_vec()).collect();
             used.sort();
             used.dedup();
             assert_eq!(used.len(), 100, "equal sizes must use every source pixel once");
